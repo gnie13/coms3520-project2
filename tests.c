@@ -63,10 +63,124 @@ static void t_example_immediate(void) {
     check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
 }
 
+/* protocol_random. Rule: with writes completing in random order, the
+ * journaling order holds (TxE only after data, TxB, journal bitmap and
+ * journal inode complete; checkpoints only after TxE completes;
+ * write_complete only after both checkpoints), at most one request is in
+ * each stage, and every request finishes, in request order. */
+#define PR_N 250
+static void t_protocol_random(void) {
+    bs_mode(BS_ASYNC);          /* before init_journal */
+    init_journal();
+    start_client(1, PR_N);      /* a client thread, so this thread never
+                                   blocks in request_write */
+    bs_wait_quiet();
+    check_protocol(0);          /* stop at the first broken rule */
+    wait_for_writes(PR_N);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* protocol_immediate (not a required test). Rule: the same as
+ * protocol_random, with every write completing immediately, inside its
+ * issue_* call, on the issuing thread: the journal must not lose those
+ * completions or deadlock on them. */
+static void t_protocol_immediate(void) {
+    bs_mode(BS_IMMEDIATE);
+    init_journal();
+    start_client(1, PR_N);
+    bs_wait_quiet();
+    check_protocol(0);
+    wait_for_writes(PR_N);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* txe_delay. Rule: a request is not finished until its TxE completes, and
+ * no later request finishes before it: while request 1's TxE is held, no
+ * request calls write_complete. After the release, every request finishes
+ * correctly and in order. */
+static void t_txe_delay(void) {
+    bs_mode(BS_ASYNC);
+    init_journal();
+    bs_hold(BS_TXE, 1);         /* before any request, so TxE(1) cannot
+                                   complete first */
+    start_client(1, 10);
+    bs_wait_quiet();
+    check_protocol(0);
+    int txe1 = bs_issued(BS_TXE, 1);
+    TEST_ASSERT(txe1 == 1,
+                "TxE of write 1 issued %d times while held, expected 1 "
+                "(request 1 should reach its commit)", txe1);
+    int done = bs_write_completes();
+    TEST_ASSERT(done == 0,
+                "%d requests finished while TxE of write 1 was held, "
+                "expected 0", done);
+    bs_release(BS_TXE, 1);
+    wait_for_writes(10);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* Helper: wait (polling, which is fine in tests) until write_id's write of
+ * this kind has been issued, so a client thread that starts late cannot
+ * make a correct journal fail. Fails the test after about 2 seconds. */
+static void wait_issued(int kind, int write_id) {
+    for (int ms = 0; bs_issued(kind, write_id) == 0; ms++) {
+        if (ms >= 2000)
+            test_fail("%s write for write %d was never issued",
+                      bs_kind_name(kind), write_id);
+        sleep_ms(1);
+    }
+}
+
+/* hold_each_kind. Rule: the commit barrier. TxE for a request is issued
+ * only after all four of its step 1 and 2 writes (data, TxB, journal bitmap,
+ * journal inode) have completed, so holding any one of them keeps TxE from
+ * being issued and keeps every request from finishing. Each of the four is
+ * held in turn, in its own round with its own write_ids; after the release,
+ * every request finishes, in order. */
+static void t_hold_each_kind(void) {
+    bs_mode(BS_ASYNC);
+    init_journal();
+    for (int k = 0; k < 4; k++) {
+        int kind = BS_DATA + k;     /* BS_DATA, BS_TXB, BS_JBITMAP, BS_JINODE */
+        int first = 3 * k + 1;      /* this round: requests first..first+2 */
+        bs_hold(kind, first);       /* before the client starts */
+        start_client(first, 3);
+        wait_issued(kind, first);
+        bs_wait_quiet();
+        check_protocol(0);          /* stop at the first broken rule */
+        int txe = bs_issued(BS_TXE, first);
+        TEST_ASSERT(txe == 0,
+                    "txe issued for write %d while its %s write was held",
+                    first, bs_kind_name(kind));
+        int txe_all = bs_issued(BS_TXE, BS_ANY);
+        TEST_ASSERT(txe_all == 3 * k,
+                    "%d txe writes issued with %s of write %d held, "
+                    "expected %d (earlier rounds only)",
+                    txe_all, bs_kind_name(kind), first, 3 * k);
+        int done = bs_write_completes();
+        TEST_ASSERT(done == 3 * k,
+                    "%d requests finished with %s of write %d held, "
+                    "expected %d (earlier rounds only)",
+                    done, bs_kind_name(kind), first, 3 * k);
+        bs_release(kind, first);
+        wait_for_writes(3 * (k + 1));
+        check_protocol(0);
+    }
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
 /* The tests: { name, function, one-line description }. */
 static const test_t tests[] = {
     { "example_immediate", t_example_immediate,
       "immediate completion: 10 requests finish" },
+    { "protocol_random", t_protocol_random,
+      "random completion order: 250 requests, protocol checker clean" },
+    { "protocol_immediate", t_protocol_immediate,
+      "immediate completion: 250 requests, protocol checker clean" },
+    { "txe_delay", t_txe_delay,
+      "TxE(1) held: nothing finishes; after release all 10 finish" },
+    { "hold_each_kind", t_hold_each_kind,
+      "each step 1-2 write held in turn: no TxE until it completes" },
 };
 
 int main(int argc, char **argv) {

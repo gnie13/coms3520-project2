@@ -1,124 +1,103 @@
 /*
- * journal.c -- the simple version from the project handout
+ * journal.c -- correct for one request at a time (Checkpoint 2)
  * COM S 3520 Project 2 (Fall 2026)
  *
- * This version issues every write in the correct order, but it assumes
- * that each issued write completes immediately (before the issue call
- * returns). It does not wait for anything, so it is wrong as soon as writes
- * complete later or out of order. Your first tests show it (Section 2.3).
+ * Overall approach (this checkpoint; it is replaced by the three-thread
+ * pipeline in Checkpoint 3):
  *
- * TODO (Section 2.4, Documentation): when you replace this simple version with
- * your pipeline, replace this comment with a description of your overall
- * approach: how your threads avoid race conditions and how they achieve
- * maximum concurrency.
+ * request_write does all four journaling steps itself, on the caller's
+ * thread, and waits for each step's writes to complete before it starts the
+ * next step. Two semaphores do all the coordination:
+ *
+ *   done           starts at 0. Every completion function posts it once and
+ *                  does nothing else. After issuing a step's n writes,
+ *                  request_write waits on it n times. A semaphore counts
+ *                  posts, so a completion that arrives before the wait, even
+ *                  inside the issue_* call that started the write, is not
+ *                  lost: the later sem_wait finds it already counted.
+ *   one_at_a_time  starts at 1 and is used as a lock around the whole of
+ *                  request_write, so only one request is in the journal at a
+ *                  time when several clients call request_write. Because of
+ *                  it, and because each step waits for every one of its
+ *                  posts before the next step issues anything, done is 0 at
+ *                  the start of each step and every post belongs to the step
+ *                  that is waiting.
+ *
+ * The waits enforce the journaling order: TxE is issued only after data,
+ * TxB, journal bitmap and journal inode have all completed; the bitmap and
+ * inode checkpoints only after TxE completed; write_complete only after both
+ * checkpoints completed. write_complete is called before one_at_a_time is
+ * released, so requests finish in the order they entered.
+ *
+ * Race conditions: the only shared state is the two semaphores; there are no
+ * shared flags or counters to read or write unprotected.
+ *
+ * Deadlock: a completion function never waits for anything. With immediate
+ * completion it runs inside issue_*, on the thread that holds one_at_a_time;
+ * it only posts done, which never blocks, so it returns and the later wait
+ * goes straight through.
+ *
+ * No busy waiting: every wait is a blocking sem_wait.
+ *
+ * Concurrency: none yet. One request at a time, start to finish; the pipeline
+ * comes in Checkpoint 3.
  */
+#include <semaphore.h>
 #include <stdio.h>
 #include "journal.h"
 
-/* One flag per write kind works here only because this version handles one
- * request at a time, start to finish, on the caller's thread. Don't carry
- * these flags into your pipeline: with three threads and several requests
- * in flight, a single "txe complete" flag cannot tell request 3's TxE from
- * request 4's, and reading and writing it from different threads, with no
- * semaphore guarding it, is a data race. */
-int is_write_data_complete;
-int is_journal_txb_complete;
-int is_journal_bitmap_complete;
-int is_journal_inode_complete;
-int is_journal_txe_complete;
-int is_write_bitmap_complete;
-int is_write_inode_complete;
+static sem_t done;            /* one post per completed write */
+static sem_t one_at_a_time;   /* 1 = no request in the journal */
 
-/* This function can be used to initialize the semaphores, buffers and
- * threads. */
+/* Called once, before any request. */
 void init_journal(void) {
-    // initialize semaphores, buffers and threads here
+    sem_init(&done, 0, 0);
+    sem_init(&one_at_a_time, 0, 1);
 }
 
-/* Called by the file system to request writing data to persistent storage.
- * This simple version does not correctly deal with concurrency. It issues
- * all writes in the correct order, but it assumes issued writes always
- * complete immediately and therefore it doesn't wait for each phase to
- * complete. */
+/* Wait for n completions (n writes this step issued). */
+static void wait_done(int n) {
+    for (int i = 0; i < n; i++)
+        sem_wait(&done);
+}
+
+/* Called by the file system (or a test client) to request a write. Returns
+ * once the request has finished all four steps and write_complete has been
+ * called. */
 void request_write(int write_id) {
-    // write data and journal metadata
-    is_write_data_complete = 0;
-    is_journal_txb_complete = 0;
-    is_journal_bitmap_complete = 0;
-    is_journal_inode_complete = 0;
+    sem_wait(&one_at_a_time);
+
+    // steps 1 and 2: write data and journal metadata, wait for all four
     issue_write_data(write_id);
     issue_journal_txb(write_id);
     issue_journal_bitmap(write_id);
     issue_journal_inode(write_id);
-    // normally we should wait here for the 4 issues to complete, but this
-    // simple implementation doesn't have concurrency, so instead we will
-    // just call it an error if anything isn't complete in this version
-    if (!is_write_data_complete || !is_journal_txb_complete
-        || !is_journal_bitmap_complete || !is_journal_inode_complete) {
-        printf("ERROR: writing data or journal failed!\n");
-        return;
-    }
+    wait_done(4);
 
-    // commit transaction by writing txe
-    is_journal_txe_complete = 0;
+    // step 3: commit by writing TxE, wait for it to complete
     issue_journal_txe(write_id);
-    // normally we should wait here for the issue to complete
-    if (!is_journal_txe_complete) {
-        printf("ERROR: writing txe to journal failed!\n");
-        return;
-    }
+    wait_done(1);
 
-    // checkpoint by writing metadata
-    is_write_bitmap_complete = 0;
-    is_write_inode_complete = 0;
+    // step 4: checkpoint the metadata, wait for both
     issue_write_bitmap(write_id);
     issue_write_inode(write_id);
-    // normally we should wait here for the 2 issues to complete
-    if (!is_write_bitmap_complete || !is_write_inode_complete) {
-        printf("ERROR: writing metadata failed!\n");
-        return;
-    }
+    wait_done(2);
 
-    // tell the file system that the write is complete
+    // tell the file system the write is complete, still in order
     write_complete(write_id);
+
+    sem_post(&one_at_a_time);
 }
 
 /* Completion functions. The block service calls each one when the matching
- * write has reached persistent storage (e.g., it is physically written to
- * disk). In this simple version each one only sets its flag.
- * (void)write_id tells the compiler that write_id is unused on purpose;
- * your version will need it. */
-void journal_txb_complete(int write_id) {
-    (void)write_id;
-    is_journal_txb_complete = 1;
-}
-
-void journal_bitmap_complete(int write_id) {
-    (void)write_id;
-    is_journal_bitmap_complete = 1;
-}
-
-void journal_inode_complete(int write_id) {
-    (void)write_id;
-    is_journal_inode_complete = 1;
-}
-
-void write_data_complete(int write_id) {
-    (void)write_id;
-    is_write_data_complete = 1;
-}
-
-void journal_txe_complete(int write_id) {
-    (void)write_id;
-    is_journal_txe_complete = 1;
-}
-
-void write_bitmap_complete(int write_id) {
-    (void)write_id;
-    is_write_bitmap_complete = 1;
-}
-
-void write_inode_complete(int write_id) {
-    (void)write_id;
-    is_write_inode_complete = 1;
-}
+ * write has completed, from any thread, in any order, possibly inside the
+ * issue_* call that started it. Each only posts done: it must never wait,
+ * or immediate completion would deadlock on the issuing thread. write_id is
+ * not needed, because only one request's writes are outstanding at a time. */
+void journal_txb_complete(int write_id)    { (void)write_id; sem_post(&done); }
+void journal_bitmap_complete(int write_id) { (void)write_id; sem_post(&done); }
+void journal_inode_complete(int write_id)  { (void)write_id; sem_post(&done); }
+void write_data_complete(int write_id)     { (void)write_id; sem_post(&done); }
+void journal_txe_complete(int write_id)    { (void)write_id; sem_post(&done); }
+void write_bitmap_complete(int write_id)   { (void)write_id; sem_post(&done); }
+void write_inode_complete(int write_id)    { (void)write_id; sem_post(&done); }
