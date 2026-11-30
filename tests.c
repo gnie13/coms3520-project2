@@ -121,9 +121,12 @@ static void t_txe_delay(void) {
 
 /* Helper: wait (polling, which is fine in tests) until write_id's write of
  * this kind has been issued, so a client thread that starts late cannot
- * make a correct journal fail. Fails the test after about 2 seconds. */
+ * make a correct journal fail. Each poll also runs the protocol checker, so
+ * a broken journal fails at once with the rule it broke instead of waiting
+ * here. Fails the test after about 2 seconds. */
 static void wait_issued(int kind, int write_id) {
     for (int ms = 0; bs_issued(kind, write_id) == 0; ms++) {
+        check_protocol(0);
         if (ms >= 2000)
             test_fail("%s write for write %d was never issued",
                       bs_kind_name(kind), write_id);
@@ -169,6 +172,122 @@ static void t_hold_each_kind(void) {
     check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
 }
 
+/* pipeline. Rule: maximum concurrency between stages. While request 1
+ * waits for its TxE (stage 2), request 2 gets through steps 1 and 2: all
+ * four of its data and journal writes are issued and complete. */
+static void t_pipeline(void) {
+    bs_mode(BS_ASYNC);
+    init_journal();
+    bs_hold(BS_TXE, 1);
+    start_client(1, 2);
+    wait_issued(BS_TXE, 1);
+    bs_wait_quiet();
+    check_protocol(0);
+    for (int k = BS_DATA; k <= BS_JINODE; k++) {
+        int c = bs_completed(k, 2);
+        TEST_ASSERT(c == 1,
+                    "while TxE of write 1 was held, write 2's %s write "
+                    "%s, expected it to complete (steps 1 and 2 of write "
+                    "2 should overlap write 1's commit)",
+                    bs_kind_name(k),
+                    bs_issued(k, 2) ? "was issued but not completed"
+                                    : "was never issued");
+    }
+    int done = bs_write_completes();
+    TEST_ASSERT(done == 0,
+                "%d requests finished while TxE of write 1 was held, "
+                "expected 0", done);
+    bs_release(BS_TXE, 1);
+    wait_for_writes(2);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* one_per_stage. Rule: at most one request is in each stage. For each of
+ * the three stages in turn, while a request is held in that stage, the next
+ * request issues no write of that stage. */
+static void t_one_per_stage(void) {
+    /* round r holds one write of stage r for request first = 2r + 1 */
+    static const int held[3] = { BS_DATA, BS_TXE, BS_BITMAP };
+    static const int lo[3]   = { BS_DATA, BS_TXE, BS_BITMAP };
+    static const int hi[3]   = { BS_JINODE, BS_TXE, BS_INODE };
+    bs_mode(BS_ASYNC);
+    init_journal();
+    for (int r = 0; r < 3; r++) {
+        int first = 2 * r + 1, next = first + 1;
+        bs_hold(held[r], first);
+        start_client(first, 2);
+        wait_issued(held[r], first);
+        bs_wait_quiet();
+        check_protocol(0);          /* the checker's same-stage rule */
+        for (int k = lo[r]; k <= hi[r]; k++) {
+            int n = bs_issued(k, next);
+            TEST_ASSERT(n == 0,
+                        "stage %d: %s issued for write %d while write %d "
+                        "was held in that stage (its %s write)",
+                        r + 1, bs_kind_name(k), next, first,
+                        bs_kind_name(held[r]));
+        }
+        bs_release(held[r], first);
+        wait_for_writes(2 * (r + 1));
+    }
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* fill_count. Rule: maximum concurrency and the stuck message. With request
+ * 1's TxE held and 3 * B + 5 requests made, exactly FILL_DATA requests have
+ * their data write issued (reach stage 1) and exactly FILL_RETURNS calls to
+ * request_write return, and "thread stuck because of full buffer" is
+ * printed. FILL_DATA and FILL_RETURNS are my predictions, in terms of
+ * B = BUFFER_SIZE. */
+#define FILL_N       (3 * B + 5)
+#define FILL_DATA    (B + 2)
+#define FILL_RETURNS (2 * B + 2)
+static void t_fill_count(void) {
+    bs_mode(BS_ASYNC);
+    init_journal();
+    bs_hold(BS_TXE, 1);
+    start_client(1, FILL_N);
+    wait_issued(BS_TXE, 1);
+    bs_wait_quiet();
+    check_protocol(0);
+    int d = bs_issued(BS_DATA, BS_ANY);
+    int r = clients_returned();
+    TEST_ASSERT(d == FILL_DATA,
+                "with TxE of write 1 held, %d data writes issued, "
+                "expected %d (B + 2)", d, FILL_DATA);
+    TEST_ASSERT(r == FILL_RETURNS,
+                "with TxE of write 1 held, %d request_write calls "
+                "returned, expected %d (2 * B + 2)", r, FILL_RETURNS);
+    TEST_ASSERT(output_contains("thread stuck because of full buffer"),
+                "\"thread stuck because of full buffer\" was not printed");
+    bs_release(BS_TXE, 1);
+    wait_for_writes(FILL_N);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
+/* fifo. Rule: write_complete is called in request order. A FIFO bug only
+ * shows when a buffer holds more than one request, so the test fills the
+ * buffers on purpose: with TxE and bitmap of write 1 held, buffers 1 and 2
+ * fill; releasing TxE lets buffer 3 fill behind the held bitmap; releasing
+ * the bitmap drains everything. */
+static void t_fifo(void) {
+    bs_mode(BS_ASYNC);
+    init_journal();
+    bs_hold(BS_TXE, 1);
+    bs_hold(BS_BITMAP, 1);
+    start_client(1, FILL_N);
+    wait_issued(BS_TXE, 1);
+    bs_wait_quiet();                /* buffers 1 and 2 fill */
+    check_protocol(0);
+    bs_release(BS_TXE, 1);
+    wait_issued(BS_BITMAP, 1);
+    bs_wait_quiet();                /* buffer 3 fills behind bitmap(1) */
+    check_protocol(0);
+    bs_release(BS_BITMAP, 1);
+    wait_for_writes(FILL_N);
+    check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
+}
+
 /* The tests: { name, function, one-line description }. */
 static const test_t tests[] = {
     { "example_immediate", t_example_immediate,
@@ -181,6 +300,14 @@ static const test_t tests[] = {
       "TxE(1) held: nothing finishes; after release all 10 finish" },
     { "hold_each_kind", t_hold_each_kind,
       "each step 1-2 write held in turn: no TxE until it completes" },
+    { "pipeline", t_pipeline,
+      "TxE(1) held: write 2 gets through steps 1 and 2" },
+    { "one_per_stage", t_one_per_stage,
+      "each stage held in turn: the next request does not enter it" },
+    { "fill_count", t_fill_count,
+      "TxE(1) held, 3B+5 requests: B+2 reach stage 1, 2B+2 return" },
+    { "fifo", t_fifo,
+      "buffers filled by holds: write_complete in request order" },
 };
 
 int main(int argc, char **argv) {
