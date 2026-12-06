@@ -492,12 +492,28 @@ void bs_release(int kind, int write_id) {
     add_rule(kind, write_id, 0, "bs_release");
 }
 
-/* TODO (Checkpoint 4, for stress): perturbation. Remember the percentage and
- * the maximum delay; then perturb_delay_us returns 0, or (in percent% of
- * calls) a random delay from 1 to max_delay_us. The provided code sleeps
- * that long, with bs_mutex released, after an issue and before a
- * completion function runs. Called while holding bs_mutex. */
+/* Checkpoint 4 (for stress): perturbation. bs_perturb remembers the
+ * percentage and the maximum delay; perturb_delay_us then returns 0, or (in
+ * percent% of calls) a random delay from 1 to max_delay_us. The provided
+ * code sleeps that long, with bs_mutex released, after an issue and before
+ * a completion function runs. The delays come from the same seeded
+ * generator as the completion order, so a seed fixes both. */
+static int perturb_pct;       /* 0..100; 0 = off (the default) */
+static int perturb_max_us;    /* longest delay, in microseconds */
+
 void bs_perturb(int percent, int max_delay_us) {
-    (void)percent; (void)max_delay_us;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (max_delay_us <= 0) percent = 0;     /* no delay to choose: off */
+    sem_wait(&bs_mutex);
+    perturb_pct = percent;
+    perturb_max_us = max_delay_us;
+    sem_post(&bs_mutex);
 }
-static int perturb_delay_us(void) { return 0; }
+
+/* Called while holding bs_mutex. */
+static int perturb_delay_us(void) {
+    if (perturb_pct == 0) return 0;
+    if (next_rand() % 100 >= (unsigned)perturb_pct) return 0;
+    return 1 + (int)(next_rand() % (unsigned)perturb_max_us);
+}

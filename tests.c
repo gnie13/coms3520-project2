@@ -252,12 +252,11 @@ static void t_fill_count(void) {
     check_protocol(0);
     int d = bs_issued(BS_DATA, BS_ANY);
     int r = clients_returned();
-    TEST_ASSERT(d == FILL_DATA,
-                "with TxE of write 1 held, %d data writes issued, "
-                "expected %d (B + 2)", d, FILL_DATA);
-    TEST_ASSERT(r == FILL_RETURNS,
-                "with TxE of write 1 held, %d request_write calls "
-                "returned, expected %d (2 * B + 2)", r, FILL_RETURNS);
+    TEST_ASSERT(d == FILL_DATA && r == FILL_RETURNS,
+                "with TxE of write 1 held: %d data writes issued "
+                "(expected %d = B + 2), %d request_write calls returned "
+                "(expected %d = 2 * B + 2)",
+                d, FILL_DATA, r, FILL_RETURNS);
     TEST_ASSERT(output_contains("thread stuck because of full buffer"),
                 "\"thread stuck because of full buffer\" was not printed");
     bs_release(BS_TXE, 1);
@@ -288,6 +287,37 @@ static void t_fifo(void) {
     check_protocol(BS_CHECK_ALL_DONE | BS_CHECK_FIFO);
 }
 
+/* stress. Rule: with random completion order, perturbation, and several
+ * clients calling request_write at the same time, no journaling rule is
+ * ever broken (TxE only after the four step 1 and 2 writes complete,
+ * checkpoints only after TxE completes, write_complete only after both
+ * checkpoints, one request per stage, no write or write_complete twice),
+ * and every request finishes all seven writes and write_complete exactly
+ * once. Not FIFO: with several clients, the order of requests across
+ * clients is not defined. */
+#define STRESS_CLIENTS 4
+#define STRESS_EACH    100      /* requests per client: 400 in all */
+static void stress_run(int mode) {
+    bs_mode(mode);
+    bs_perturb(20, 100);        /* before init_journal */
+    init_journal();
+    for (int c = 0; c < STRESS_CLIENTS; c++)   /* 1-100, 1001-1100, ... */
+        start_client(1 + c * 1000, STRESS_EACH);
+    int total = STRESS_CLIENTS * STRESS_EACH;
+    wait_for_writes(total);
+    bs_wait_quiet();            /* let any stray extra write show up */
+    check_protocol(BS_CHECK_ALL_DONE);
+    int done = bs_write_completes();
+    TEST_ASSERT(done == total,
+                "%d write_complete calls for %d requests", done, total);
+}
+static void t_stress(void) { stress_run(BS_ASYNC); }
+
+/* stress_immediate (not a required test). Rule: the same as stress, with
+ * every write completing immediately, inside its issue_* call on the
+ * journal thread that issued it, while several clients make requests. */
+static void t_stress_immediate(void) { stress_run(BS_IMMEDIATE); }
+
 /* The tests: { name, function, one-line description }. */
 static const test_t tests[] = {
     { "example_immediate", t_example_immediate,
@@ -308,6 +338,10 @@ static const test_t tests[] = {
       "TxE(1) held, 3B+5 requests: B+2 reach stage 1, 2B+2 return" },
     { "fifo", t_fifo,
       "buffers filled by holds: write_complete in request order" },
+    { "stress", t_stress,
+      "random order, perturbation, 4 clients x 100 requests" },
+    { "stress_immediate", t_stress_immediate,
+      "immediate completion, perturbation, 4 clients x 100 requests" },
 };
 
 int main(int argc, char **argv) {
